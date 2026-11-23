@@ -157,93 +157,150 @@ function topicDocuments(question: string): string[] {
   return [];
 }
 
+const sleep = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
+
 /**
- * Menghasilkan Vektor Embedding lewat OpenRouter (BAAI BGE-M3 1024-dim)
+ * Menghasilkan Vektor Embedding lewat OpenRouter (BAAI BGE-M3 1024-dim) dengan 1x retry + timeout
  */
 async function embedText(text: string): Promise<number[]> {
-  const res = await fetch(`${config.embeddingBaseUrl}/embeddings`, {
+  let lastError: Error | null = null;
+  for (let attempt = 1; attempt <= 2; attempt++) {
+    try {
+      const res = await fetch(`${config.embeddingBaseUrl}/embeddings`, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${config.embeddingApiKey}`,
+        },
+        body: JSON.stringify({
+          model: config.embeddingModel,
+          input: text,
+        }),
+        signal: AbortSignal.timeout(15000),
+      });
+
+      if (res.ok) {
+        const data = (await res.json()) as any;
+        const embedding = data?.data?.[0]?.embedding;
+        if (Array.isArray(embedding) && embedding.length > 0) {
+          return embedding;
+        }
+        throw new Error('Embedding API returned empty vector.');
+      }
+
+      const errText = await res.text();
+      lastError = new Error(`Embedding API failed (${res.status}): ${errText.slice(0, 120)}`);
+      // Retry only on transient rate-limit / server errors
+      if (attempt === 1 && (res.status === 429 || res.status >= 500)) {
+        await sleep(700);
+        continue;
+      }
+      throw lastError;
+    } catch (err) {
+      lastError = err instanceof Error ? err : new Error(String(err));
+      if (attempt === 1) {
+        await sleep(700);
+        continue;
+      }
+    }
+  }
+  throw lastError || new Error('Embedding API failed.');
+}
+
+async function requestChatCompletion(
+  baseUrl: string,
+  apiKey: string,
+  model: string,
+  messages: Array<{ role: string; content: string }>,
+  temperature: number
+): Promise<string | null> {
+  const isGoogleOpenAI = baseUrl.includes('generativelanguage.googleapis.com');
+  const payload: Record<string, unknown> = {
+    model,
+    messages,
+    max_tokens: 1500,
+  };
+
+  if (isGoogleOpenAI) {
+    if (model.includes('gemini-2.5')) {
+      payload.reasoning_effort = 'none';
+      payload.temperature = temperature;
+    } else if (model.includes('gemini-3')) {
+      payload.reasoning_effort = 'minimal';
+      // Gemini 3.x Flash-Lite ignores/disallows custom temperature on minimal thinking
+      if (!model.includes('flash-lite')) {
+        payload.temperature = temperature;
+      }
+    } else {
+      payload.temperature = temperature;
+    }
+  } else {
+    payload.temperature = temperature;
+  }
+
+  const res = await fetch(`${baseUrl}/chat/completions`, {
     method: 'POST',
     headers: {
       'Content-Type': 'application/json',
-      Authorization: `Bearer ${config.embeddingApiKey}`,
+      Authorization: `Bearer ${apiKey}`,
     },
-    body: JSON.stringify({
-      model: config.embeddingModel,
-      input: text,
-    }),
+    body: JSON.stringify(payload),
+    signal: AbortSignal.timeout(25000),
   });
 
-  if (!res.ok) {
-    const errText = await res.text();
-    throw new Error(`Embedding API failed (${res.status}): ${errText.slice(0, 100)}`);
+  if (res.ok) {
+    const data = (await res.json()) as any;
+    const content = data?.choices?.[0]?.message?.content;
+    if (content && String(content).trim()) {
+      return String(content).trim();
+    }
+    console.warn(`[RAG Engine] Empty content from ${model}`);
+    return null;
   }
 
-  const data = (await res.json()) as any;
-  return data.data[0].embedding;
+  const errText = await res.text();
+  console.warn(`[RAG Engine] Provider (${model}) HTTP ${res.status}: ${errText.slice(0, 150)}`);
+  return null;
 }
 
 /**
- * Panggil LLM Chat Completion (Bariska Cloud / OpenRouter Fallback)
+ * Panggil LLM Chat Completion dengan Multi-Key Failover + Model Cadangan + OpenRouter Fallback
  */
 async function callChatCompletion(
   messages: Array<{ role: string; content: string }>,
   temperature: number = 0.2
 ): Promise<string> {
-  // Coba Provider Utama (Bariska Cloud)
-  try {
-    const res = await fetch(`${config.chatBaseUrl}/chat/completions`, {
-      method: 'POST',
-      headers: {
-        'Content-Type': 'application/json',
-        Authorization: `Bearer ${config.chatApiKey}`,
-      },
-      body: JSON.stringify({
-        model: config.chatModel,
-        messages,
-        temperature,
-        max_tokens: 2500,
-      }),
-    });
-
-    if (res.ok) {
-      const data = (await res.json()) as any;
-      const content = data.choices?.[0]?.message?.content;
-      if (content) return content.trim();
-    } else {
-      const errText = await res.text();
-      console.warn(`[RAG Engine] Primary LLM (${config.chatModel}) HTTP ${res.status}: ${errText.slice(0, 150)}`);
-    }
-  } catch (e) {
-    console.warn('[RAG Engine] Primary LLM failed, using fallback:', e);
+  const keys = config.chatApiKeys;
+  const modelsToTry = [config.chatModel];
+  if (config.chatSecondaryModel && config.chatSecondaryModel !== config.chatModel) {
+    modelsToTry.push(config.chatSecondaryModel);
   }
 
-  // Fallback ke OpenRouter (DeepSeek Chat resmi)
-  const openRouterApiKey = config.chatFallbackApiKey || config.embeddingApiKey;
-  if (openRouterApiKey) {
-    try {
-      const fallbackRes = await fetch('https://openrouter.ai/api/v1/chat/completions', {
-        method: 'POST',
-        headers: {
-          'Content-Type': 'application/json',
-          Authorization: `Bearer ${openRouterApiKey}`,
-        },
-        body: JSON.stringify({
-          model: 'deepseek/deepseek-chat',
-          messages,
-          temperature,
-          max_tokens: 2500,
-        }),
-      });
-
-      if (fallbackRes.ok) {
-        const data = (await fallbackRes.json()) as any;
-        const content = data.choices?.[0]?.message?.content;
-        if (content) return content.trim();
-      } else {
-        console.warn('[RAG Engine] Fallback OpenRouter responded with:', fallbackRes.status);
+  // 1. Coba berurutan: seluruh API key pada model utama, lalu seluruh API key pada model cadangan
+  for (const model of modelsToTry) {
+    for (let i = 0; i < keys.length; i++) {
+      try {
+        const content = await requestChatCompletion(config.chatBaseUrl, keys[i], model, messages, temperature);
+        if (content) return content;
+      } catch (err) {
+        console.warn(`[RAG Engine] Key #${i + 1} (${model}) error:`, err instanceof Error ? err.message : err);
       }
+    }
+  }
+
+  // 2. Fallback terakhir ke OpenRouter (menggunakan model gratis yang terkonfigurasi)
+  if (config.chatFallbackApiKey && config.chatFallbackBaseUrl !== config.chatBaseUrl) {
+    try {
+      const content = await requestChatCompletion(
+        config.chatFallbackBaseUrl,
+        config.chatFallbackApiKey,
+        config.chatFallbackModel,
+        messages,
+        temperature
+      );
+      if (content) return content;
     } catch (fallbackErr) {
-      console.warn('[RAG Engine] Fallback OpenRouter call failed:', fallbackErr);
+      console.warn('[RAG Engine] Fallback provider failed:', fallbackErr instanceof Error ? fallbackErr.message : fallbackErr);
     }
   }
 
@@ -406,7 +463,7 @@ export async function executeRagQuery(
     return (relativeScore >= 0.75 || scoreDiff <= 0.15) && r.rerank >= 0.40;
   });
 
-  const maxLimit = Math.min(10, Math.max(1, topK || 10));
+  const maxLimit = Math.min(6, Math.max(1, topK || 6));
   const selectedCandidates = adaptiveCandidates.slice(0, maxLimit);
 
   // 5. Pembentukan Konteks Bukti & Metadata Sumber
@@ -422,7 +479,7 @@ export async function executeRagQuery(
     const section = humanizeSection(p.source_section);
 
     const header = `[${label}] ${meta.title} | ${article || 'pasal umum'} | halaman PDF ${p.page || '-'} | ${section}`;
-    const chunkText = String(p.text || '').slice(0, 2600);
+    const chunkText = String(p.text || '').slice(0, 1800);
 
     contextBlocks.push(`${header}\n${chunkText}`);
     candidateSources.push({
@@ -441,12 +498,12 @@ export async function executeRagQuery(
   // 6. Siapkan Pesan untuk LLM
   const messages: Array<{ role: string; content: string }> = [{ role: 'system', content: SYSTEM_PROMPT }];
 
-  // Tambahkan riwayat multi-turn jika ada
+  // Tambahkan riwayat multi-turn secukupnya (dipangkas agar hemat TPM)
   if (history && history.length > 0) {
     for (const h of history.slice(-4)) {
       messages.push({
         role: h.role === 'assistant' ? 'assistant' : 'user',
-        content: h.content,
+        content: String(h.content || '').slice(0, 1000),
       });
     }
   }
@@ -489,6 +546,16 @@ export async function executeRagQuery(
 
   // Rapikan spasi atau enter berlebih setelah pembersihan
   cleanAnswer = cleanAnswer.replace(/\n{3,}/g, '\n\n').trim();
+
+  // Pecah sitasi gabungan dalam satu kurung siku: "[S2, S5]" -> "[S2] [S5]"
+  cleanAnswer = cleanAnswer.replace(/\[([^\]]*(?:Rujukan|S)\s*\d+[^\]]*)\]/gi, (full, inner) => {
+    if (!inner.includes(',')) return full;
+    const matches = inner.match(/(?:Rujukan|S)\s*\d+/gi);
+    if (matches && matches.length > 1) {
+      return matches.map((m: string) => `[${m.trim()}]`).join(' ');
+    }
+    return full;
+  });
 
   // 9. Normalisasi & Penomoran Ulang Sitasi (Sequential Re-indexing):
   // Kita remap urutan kutipan yang muncul dalam teks bersih menjadi [Rujukan 1], [Rujukan 2], dst.

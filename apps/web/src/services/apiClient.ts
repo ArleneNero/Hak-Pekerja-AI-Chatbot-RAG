@@ -45,7 +45,7 @@ export async function sendQueryToRag(
         question,
         conversationId: opts.conversationId,
         history: opts.history || [],
-        top_k: 10, // Batas atas pencarian; engine akan memfilter se-relevan mungkin secara dinamis
+        top_k: 6, // Batas atas pencarian untuk efisiensi token & kecepatan
       }),
       signal: opts.signal,
     });

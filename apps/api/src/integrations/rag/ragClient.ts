@@ -14,7 +14,7 @@ class RagClient {
 
   async checkHealth(): Promise<boolean> {
     // Dengan embedded RAG, health selalu true jika config Qdrant & Chat Key tersedia
-    if (config.qdrantUrl && config.chatApiKey) {
+    if (config.qdrantUrl && config.chatApiKeys.length > 0) {
       return true;
     }
     try {
@@ -36,7 +36,7 @@ class RagClient {
   ): Promise<RagQueryResponse> {
     // 1. Prioritaskan Eksekusi Embedded RAG (Pola Xiaomimi - Langsung di Node.js)
     try {
-      if (config.qdrantUrl && config.chatApiKey) {
+      if (config.qdrantUrl && config.chatApiKeys.length > 0) {
         return await executeRagQuery(question, topK, requestId, history);
       }
     } catch (embeddedErr) {
